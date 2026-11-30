@@ -693,7 +693,8 @@ describe("named tunnels (fork extension)", () => {
 	it("rejects an invalid name even with the token", async () => {
 		expect((await createNamed("Bad_Name!", ADMIN)).status).toBe(400);
 		// A random-id-shaped string is not a claimable name.
-		expect((await createNamed("abcdefghijk2", ADMIN)).status).toBe(400);
+		// (Upstream v2.2.0 lengthened ids from 12 to 16 chars.)
+		expect((await createNamed("abcdefghijkmnpq2", ADMIN)).status).toBe(400);
 	});
 
 	it("creates a named tunnel and connects to it by name", async () => {
