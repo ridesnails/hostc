@@ -7,23 +7,27 @@ import {
 	isTunnelPrefix,
 	PROTOCOL_HEADER,
 	PROTOCOL_VERSION,
-	TUNNEL_ID_ALPHABET,
-	TUNNEL_ID_LENGTH,
 	tunnelIdFromLabel,
 } from "@hostc/protocol";
 
+import { resolveTunnelLimits } from "./limits.ts";
+import { locationHintFromCf } from "./location.ts";
 import { errorResponse, pages } from "./pages.ts";
-import { signConnectToken, verifyConnectToken } from "./token.ts";
-import { CONNECT_URL } from "./tunnel.ts";
+import { createTunnelId, signConnectToken, verifyConnectToken, verifyTunnelId } from "./token.ts";
+import { CONNECT_URL, TUNNEL_MISSING_HEADER } from "./tunnel.ts";
 
 export { Tunnel } from "./tunnel.ts";
 
+/** Expired tunnel ids are never reused; caching their 404 keeps repeat visits off the Durable Object. */
+const EXPIRED_CACHE_TTL_SECONDS = 3600;
+
 export default {
-	async fetch(request, env): Promise<Response> {
+	async fetch(request, env, ctx): Promise<Response> {
 		const url = new URL(request.url);
-		const tunnelId = tunnelIdFromHost(url.host, env.TUNNEL_DOMAIN);
+		const fromHost = tunnelIdFromHost(url.host, env.TUNNEL_DOMAIN);
+		const tunnelId = fromHost === undefined ? tunnelIdFromAlias(url.host, env.TUNNEL_ALIASES) : fromHost;
 		if (tunnelId !== undefined) {
-			return handleTunnelRequest(request, env, tunnelId);
+			return handleTunnelRequest(request, env, ctx, tunnelId);
 		}
 
 		if (url.pathname === "/api/health") {
@@ -38,11 +42,11 @@ export default {
 			}
 		}
 		if (url.pathname === API_TUNNELS_PATH) {
-			return request.method === "POST" ? createTunnel(request, env, url) : jsonError(405, "Method not allowed");
+			return request.method === "POST" ? createTunnel(request, env, ctx, url) : jsonError(405, "Method not allowed");
 		}
 		const connect = url.pathname.match(/^\/api\/tunnels\/([^/]+)\/connect$/);
 		if (connect?.[1]) {
-			return connectTunnel(request, env, connect[1]);
+			return connectTunnel(request, env, ctx, connect[1]);
 		}
 		return jsonError(404, "Not found");
 	},
@@ -75,14 +79,58 @@ export function tunnelIdFromHost(host: string, tunnelDomain: string): string | n
 	return isTunnelLabel(label) ? label : null;
 }
 
-function handleTunnelRequest(request: Request, env: Env, tunnelId: string | null): Promise<Response> | Response {
-	if (tunnelId === null) {
-		return errorResponse(request, pages.notFound);
+/**
+ * Fork extension: exact-host aliases for hostnames outside the tunnel domain.
+ * `TUNNEL_ALIASES` is a JSON object mapping a lowercase hostname to a tunnel
+ * id or name, e.g. `{"magpie.example.com":"magpie"}`. This lets a tunnel also
+ * answer on a first-level domain already covered by Universal SSL, which a
+ * multi-level `<name>.<tunnel-domain>` hostname is not. Returns `undefined`
+ * when the host has no alias or the mapping is unusable; never throws.
+ */
+export function tunnelIdFromAlias(host: string, aliases: unknown): string | undefined {
+	if (typeof aliases !== "string") {
+		return undefined;
 	}
-	return env.TUNNEL.getByName(tunnelId).fetch(request);
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(aliases);
+	} catch {
+		return undefined;
+	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+		return undefined;
+	}
+	const id = (parsed as Record<string, unknown>)[host.toLowerCase()];
+	return typeof id === "string" && isTunnelLabel(id) ? id : undefined;
 }
 
-async function createTunnel(request: Request, env: Env, url: URL): Promise<Response> {
+async function handleTunnelRequest(
+	request: Request,
+	env: Env,
+	ctx: ExecutionContext,
+	tunnelId: string | null,
+): Promise<Response> {
+	// Named tunnels (fork extension) carry no HMAC tag, so they skip the
+	// random-id check; the connect token still authenticates them on connect,
+	// and an unclaimed name still 404s at the Durable Object.
+	if (tunnelId === null || (!isTunnelName(tunnelId) && !(await verifyTunnelId(env.TOKEN_SECRET, tunnelId)))) {
+		return errorResponse(request, pages.notFound);
+	}
+	const cache = caches.default;
+	const cacheKey = expiredCacheKey(tunnelId);
+	if (await cache.match(cacheKey)) {
+		return errorResponse(request, pages.notFound);
+	}
+	try {
+		const response = await env.TUNNEL.getByName(tunnelId).fetch(request);
+		return cacheIfMissing(response, cache, cacheKey, ctx);
+	} catch (error) {
+		recordUnavailable(env, "proxy", error);
+		return errorResponse(request, pages.unavailable);
+	}
+}
+
+async function createTunnel(request: Request, env: Env, ctx: ExecutionContext, url: URL): Promise<Response> {
 	const client = request.headers.get("cf-connecting-ip") ?? "local";
 	const { success } = await env.CREATE_LIMIT.limit({ key: client });
 	if (!success) {
@@ -113,10 +161,22 @@ async function createTunnel(request: Request, env: Env, url: URL): Promise<Respo
 		}
 		id = name;
 	} else {
+		// Random ids carry an HMAC tag (upstream v2.2.0), so the Worker can
+		// reject random subdomain probes without waking a Durable Object.
 		// An unknown prefix gets a plain address: a newer client still works against this server.
-		id = randomTunnelId();
+		id = await createTunnelId(env.TOKEN_SECRET);
 	}
-	await env.TUNNEL.getByName(id).init();
+	const locationHint = locationHintFromCf(request.cf);
+	try {
+		await env.TUNNEL.getByName(id, locationHint ? { locationHint } : undefined).init({
+			tier: "free",
+			limits: resolveTunnelLimits("free", env.TUNNEL_LIMITS),
+		});
+	} catch (error) {
+		recordUnavailable(env, "create", error);
+		return jsonError(503, "Tunnel service is temporarily unavailable. Try again later.");
+	}
+	ctx.waitUntil(caches.default.delete(expiredCacheKey(id)));
 
 	const connectUrl = new URL(`${API_TUNNELS_PATH}/${id}/connect`, url);
 	connectUrl.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -129,8 +189,10 @@ async function createTunnel(request: Request, env: Env, url: URL): Promise<Respo
 	return Response.json(body, { status: 201 });
 }
 
-async function connectTunnel(request: Request, env: Env, id: string): Promise<Response> {
-	if (!isTunnelLabel(id)) {
+async function connectTunnel(request: Request, env: Env, ctx: ExecutionContext, id: string): Promise<Response> {
+	// Named tunnels (fork extension) carry no HMAC tag, so they skip the
+	// random-id check; the connect token below still authenticates them.
+	if (!isTunnelName(id) && !(await verifyTunnelId(env.TOKEN_SECRET, id))) {
 		return jsonError(404, "Tunnel not found");
 	}
 	if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
@@ -140,7 +202,55 @@ async function connectTunnel(request: Request, env: Env, id: string): Promise<Re
 	if (!token || !(await verifyConnectToken(env.TOKEN_SECRET, id, token))) {
 		return jsonError(401, "Invalid tunnel token");
 	}
-	return env.TUNNEL.getByName(id).fetch(new Request(CONNECT_URL, request));
+	const cache = caches.default;
+	const cacheKey = expiredCacheKey(id);
+	if (await cache.match(cacheKey)) {
+		return jsonError(404, "Tunnel not found");
+	}
+	try {
+		const response = await env.TUNNEL.getByName(id).fetch(new Request(CONNECT_URL, request));
+		return cacheIfMissing(response, cache, cacheKey, ctx);
+	} catch (error) {
+		recordUnavailable(env, "connect", error);
+		return jsonError(503, "Tunnel service is temporarily unavailable. Try again later.");
+	}
+}
+
+function recordUnavailable(env: Env, op: "create" | "connect" | "proxy", error: unknown): void {
+	console.error(
+		JSON.stringify({
+			event: "do_error",
+			op,
+			error: error instanceof Error ? error.message : String(error),
+		}),
+	);
+	try {
+		env.ERRORS.writeDataPoint({ blobs: [pages.unavailable.title], indexes: [pages.unavailable.title] });
+	} catch {
+		// Analytics Engine write limits must not mask the 503 fallback.
+	}
+}
+
+function cacheIfMissing(response: Response, cache: Cache, cacheKey: Request, ctx: ExecutionContext): Response {
+	if (!response.headers.has(TUNNEL_MISSING_HEADER)) {
+		return response;
+	}
+	ctx.waitUntil(
+		cache.put(
+			cacheKey,
+			new Response("gone", {
+				status: 200,
+				headers: { "cache-control": `public, max-age=${EXPIRED_CACHE_TTL_SECONDS}` },
+			}),
+		),
+	);
+	const headers = new Headers(response.headers);
+	headers.delete(TUNNEL_MISSING_HEADER);
+	return new Response(response.body, { status: response.status, headers });
+}
+
+function expiredCacheKey(tunnelId: string): Request {
+	return new Request(`https://expired.hostc.internal/${tunnelId}`);
 }
 
 function checkProtocol(request: Request): Response | null {
@@ -191,13 +301,6 @@ async function isNamedTunnelAdmin(request: Request, env: Env): Promise<boolean> 
 	}
 	return diff === 0;
 }
-
-function randomTunnelId(): string {
-	// The alphabet has 32 characters, so masking a random byte has no bias.
-	const bytes = crypto.getRandomValues(new Uint8Array(TUNNEL_ID_LENGTH));
-	return Array.from(bytes, (byte) => TUNNEL_ID_ALPHABET[byte & 31]).join("");
-}
-
 function jsonError(status: number, error: string): Response {
 	return Response.json({ error }, { status });
 }

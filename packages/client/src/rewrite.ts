@@ -6,18 +6,71 @@ import type { HeaderList } from "@hostc/protocol";
  */
 export function toLocalRequestHeaders(headers: HeaderList, publicOrigin: string, target: URL): HeaderList {
 	const result: HeaderList = [["host", target.host]];
+	// The tunnel may be reached under names the client was never told about:
+	// the server routes by hostname, so an alias (custom domain) fronting the
+	// tunnel arrives here with the alias as Host. An Origin/Referer addressed
+	// to that Host is ours, not foreign, so it gets the same local rewrite as
+	// the assigned public origin. A foreign origin (any other host) is still
+	// left alone, so the rewrite never launders a cross-site request into a
+	// same-origin one.
+	const requestHost = requestHostHeader(headers);
 	for (const [name, value] of headers) {
 		const lower = name.toLowerCase();
 		if (lower === "host") {
 			continue;
 		}
-		if ((lower === "origin" || lower === "referer") && value.startsWith(publicOrigin)) {
-			result.push([name, target.origin + value.slice(publicOrigin.length)]);
-			continue;
+		if (lower === "origin" || lower === "referer") {
+			const ownOrigin = ownOriginPrefix(value, publicOrigin, requestHost);
+			if (ownOrigin !== undefined) {
+				result.push([name, target.origin + value.slice(ownOrigin.length)]);
+				continue;
+			}
 		}
 		result.push([name, value]);
 	}
 	return result;
+}
+
+/** The request's own Host header, if any. */
+function requestHostHeader(headers: HeaderList): string | undefined {
+	for (const [name, value] of headers) {
+		if (name.toLowerCase() === "host") {
+			return value;
+		}
+	}
+	return undefined;
+}
+
+/**
+ * The origin prefix of `value` when it names this tunnel: either the assigned
+ * public origin, or the origin addressed to the request's own Host. Returns
+ * undefined for foreign or unparsable values. Hosts compare by hostname, so a
+ * redundant default port never decides. The prefix is always a true prefix of
+ * `value` (exact, or followed by `/`), never a longer hostname.
+ */
+function ownOriginPrefix(value: string, publicOrigin: string, requestHost: string | undefined): string | undefined {
+	if (value === publicOrigin || value.startsWith(`${publicOrigin}/`)) {
+		return publicOrigin;
+	}
+	if (requestHost === undefined) {
+		return undefined;
+	}
+	let url: URL;
+	let hostUrl: URL;
+	try {
+		url = new URL(value);
+		hostUrl = new URL(`http://${requestHost}`);
+	} catch {
+		return undefined;
+	}
+	if (url.hostname !== hostUrl.hostname) {
+		return undefined;
+	}
+	const hostOrigin = url.origin;
+	if (value === hostOrigin || value.startsWith(`${hostOrigin}/`)) {
+		return hostOrigin;
+	}
+	return undefined;
 }
 
 /** Points redirects at the local server back at the public URL. */

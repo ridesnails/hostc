@@ -26,9 +26,57 @@ describe("header rewriting", () => {
 		]);
 	});
 
-	it("leaves foreign origins alone", () => {
-		const headers = toLocalRequestHeaders([["origin", "https://example.com"]], publicOrigin, target);
+	it("rewrites origins addressed to the request's own Host (alias)", () => {
+		// The tunnel is fronted by a custom-domain alias the client was never
+		// told about: the browser's Origin names the alias, while publicOrigin
+		// is the assigned tunnel URL. The request's own Host names the alias,
+		// so its Origin/Referer get the same local rewrite.
+		expect(
+			toLocalRequestHeaders(
+				[
+					["host", "alias.example.com"],
+					["origin", "https://alias.example.com"],
+					["referer", "https://alias.example.com/page?x=1"],
+					["cookie", "a=1"],
+				],
+				publicOrigin,
+				target,
+			),
+		).toEqual([
+			["host", "localhost:3000"],
+			["origin", "http://localhost:3000"],
+			["referer", "http://localhost:3000/page?x=1"],
+			["cookie", "a=1"],
+		]);
+	});
+
+	it("leaves a foreign origin alone even when a Host is present", () => {
+		const headers = toLocalRequestHeaders(
+			[
+				["host", "alias.example.com"],
+				["origin", "https://example.com"],
+			],
+			publicOrigin,
+			target,
+		);
 		expect(headers).toContainEqual(["origin", "https://example.com"]);
+	});
+
+	it("leaves foreign origins and prefix-spoofed origins/referers alone", () => {
+		const headers = toLocalRequestHeaders(
+			[
+				["origin", "https://example.com"],
+				["origin", `${publicOrigin}.evil.com`],
+				["referer", `${publicOrigin}.evil.com/page`],
+				["referer", publicOrigin],
+			],
+			publicOrigin,
+			target,
+		);
+		expect(headers).toContainEqual(["origin", "https://example.com"]);
+		expect(headers).toContainEqual(["origin", `${publicOrigin}.evil.com`]);
+		expect(headers).toContainEqual(["referer", `${publicOrigin}.evil.com/page`]);
+		expect(headers).toContainEqual(["referer", "http://localhost:3000"]);
 	});
 
 	it("points local redirects at the public URL", () => {
